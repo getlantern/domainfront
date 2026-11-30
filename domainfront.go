@@ -74,6 +74,7 @@ type Client struct {
 
 	crawlerConcurrency int
 	crawlInterval      time.Duration
+	resetCrawlTimer    func(*time.Timer, time.Duration) bool
 	readyQueueSize     int
 	wg                 sync.WaitGroup
 	gate               *pauseGate
@@ -185,6 +186,7 @@ func New(ctx context.Context, config *Config, options ...Option) (*Client, error
 		cacheDirty:         make(chan struct{}, 1),
 		httpClient:         http.DefaultClient,
 		crawlerConcurrency: defaultCrawlerConcurrency,
+		resetCrawlTimer:    (*time.Timer).Reset,
 		gate:               newPauseGate(),
 		crawlNow:           make(chan struct{}, 1),
 	}
@@ -361,6 +363,7 @@ func (c *Client) crawler() {
 		// leaves. Left queued, it would skip the delay after the pass.
 		select {
 		case <-c.crawlNow:
+			c.emptyPasses.Store(0)
 		default:
 		}
 		if c.pool.readyCount() >= 2 {
@@ -374,7 +377,7 @@ func (c *Client) crawler() {
 			}
 		}
 
-		timer.Reset(c.nextCrawlDelay())
+		c.resetCrawlTimer(timer, c.nextCrawlDelay())
 		select {
 		case <-c.ctx.Done():
 			return

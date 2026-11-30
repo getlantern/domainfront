@@ -70,24 +70,48 @@ func TestClient_CrawlerBacksOffWhenEveryFrontFails(t *testing.T) {
 }
 
 func TestClient_CrawlerBacksOffAfterFirstEmptyPass(t *testing.T) {
-	const fronts = 5
-	dialer := &refusingDialer{}
+	const interval = 200 * time.Millisecond
+	for _, tc := range []struct {
+		name      string
+		stalePass bool
+	}{
+		{"startup", false},
+		{"config changed during an empty pass", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			armed := make(chan time.Duration, 1)
+			client, err := New(t.Context(), manyFrontsConfig(5),
+				WithDialer(&refusingDialer{}),
+				withCrawlInterval(interval),
+				func(c *Client) {
+					if tc.stalePass {
+						c.Pause()
+					}
+					c.resetCrawlTimer = func(timer *time.Timer, delay time.Duration) bool {
+						active := timer.Reset(delay)
+						select {
+						case armed <- delay:
+						default:
+						}
+						return active
+					}
+				},
+			)
+			require.NoError(t, err)
+			defer client.Close()
 
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-
-	// New queues a wake-up before the first pass. That pass must use it up,
-	// so the 400ms wait after it still applies.
-	client, err := New(ctx, manyFrontsConfig(fronts),
-		WithDialer(dialer),
-		withCrawlInterval(200*time.Millisecond),
-	)
-	require.NoError(t, err)
-	defer client.Close()
-
-	require.Eventually(t, func() bool {
-		return dialer.dials.Load() >= fronts
-	}, time.Second, 5*time.Millisecond)
-	time.Sleep(150 * time.Millisecond)
-	assert.Equal(t, int32(fronts), dialer.dials.Load(), "second pass skipped the backoff")
+			if tc.stalePass {
+				require.NoError(t, client.applyConfig(manyFrontsConfig(1)))
+				// Model the old pass finishing after the new config queues its wake-up.
+				client.emptyPasses.Add(1)
+				client.gate.resume() // Keep the pending wake-up and count intact.
+			}
+			select {
+			case delay := <-armed:
+				require.Equal(t, 2*interval, delay)
+			case <-time.After(time.Second):
+				t.Fatal("crawler did not arm the first retry")
+			}
+		})
+	}
 }
