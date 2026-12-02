@@ -69,6 +69,33 @@ func TestFrontPool_TakeBlocksUntilReady(t *testing.T) {
 	assert.Equal(t, "1.2.3.4", got.IpAddress)
 }
 
+func TestFrontPool_TakeKeepsReadyFrontAfterCancellation(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		closePool bool
+	}{
+		{"canceled context", false},
+		{"closed pool", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			pool := newFrontPool(1)
+			pool.addReady(newFront(&Masquerade{Domain: "cdn.example.com"}, "test"))
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			if tc.closePool {
+				pool.Close()
+			} else {
+				cancel()
+			}
+
+			f, err := pool.Take(ctx)
+			require.ErrorIs(t, err, context.Canceled)
+			assert.Nil(t, f)
+			assert.Equal(t, 1, pool.readyCount())
+		})
+	}
+}
+
 func TestFrontPool_Replace_PreservesState(t *testing.T) {
 	pool := newFrontPool(0)
 	f1 := newFront(&Masquerade{Domain: "cdn.example.com", IpAddress: "1.2.3.4"}, "test")

@@ -74,15 +74,12 @@ type Client struct {
 
 	crawlerConcurrency int
 	crawlInterval      time.Duration
-	resetCrawlTimer    func(*time.Timer, time.Duration) bool
 	readyQueueSize     int
 	wg                 sync.WaitGroup
 	gate               *pauseGate
 
-	// emptyPasses counts crawl passes in a row that vetted no front.
-	emptyPasses atomic.Int32
-	// crawlNow cuts the wait between crawl passes short.
-	crawlNow chan struct{}
+	// crawlReset requests an immediate pass with fresh backoff after a config change or resume.
+	crawlReset chan struct{}
 }
 
 // Option configures a Client.
@@ -186,9 +183,8 @@ func New(ctx context.Context, config *Config, options ...Option) (*Client, error
 		cacheDirty:         make(chan struct{}, 1),
 		httpClient:         http.DefaultClient,
 		crawlerConcurrency: defaultCrawlerConcurrency,
-		resetCrawlTimer:    (*time.Timer).Reset,
 		gate:               newPauseGate(),
-		crawlNow:           make(chan struct{}, 1),
+		crawlReset:         make(chan struct{}, 1),
 	}
 
 	for _, opt := range options {
@@ -345,75 +341,75 @@ func (c *Client) returnAfterDialFailure(f *front) {
 func (c *Client) crawler() {
 	defer c.wg.Done()
 
-	// Use a reusable timer instead of time.After to avoid leaking timers.
-	// time.After creates a new timer each iteration that isn't GC'd until it
-	// fires — on memory-constrained devices this creates mounting GC pressure.
-	// Initialize stopped and drain to avoid an immediate spurious wake.
 	timer := time.NewTimer(0)
-	if !timer.Stop() {
-		<-timer.C
-	}
 	defer timer.Stop()
+	emptyPasses := 0
 
-	for {
-		if !c.gate.wait(c.ctx) {
-			return
-		}
-		// This pass serves any wake-up already queued, like the one New
-		// leaves. Left queued, it would skip the delay after the pass.
+	for c.gate.wait(c.ctx) {
+		// This pass also serves a reset queued during startup or while paused.
 		select {
-		case <-c.crawlNow:
-			c.emptyPasses.Store(0)
+		case <-c.crawlReset:
+			emptyPasses = 0
 		default:
 		}
 		if c.pool.readyCount() >= 2 {
-			c.emptyPasses.Store(0)
+			emptyPasses = 0
 		} else {
 			switch c.crawlAllFronts() {
 			case crawlVetted:
-				c.emptyPasses.Store(0)
+				emptyPasses = 0
 			case crawlEmpty:
-				c.emptyPasses.Add(1)
+				emptyPasses = min(emptyPasses+1, maxCrawlBackoffShift)
 			}
 		}
 
-		c.resetCrawlTimer(timer, c.nextCrawlDelay())
-		select {
-		case <-c.ctx.Done():
-			return
-		case <-timer.C:
-		case <-c.crawlNow:
-			timer.Stop()
-			// The reset may have come mid-pass, before that pass counted
-			// itself empty.
-			c.emptyPasses.Store(0)
+		if c.waitForNextCrawl(timer, emptyPasses) {
+			emptyPasses = 0
 		}
 	}
 }
 
-// maxCrawlBackoffShift caps the backoff at 32x the base delay, a few minutes
-// between passes at the default.
+// maxCrawlBackoffShift caps the idle delay at 32 times the base interval.
 const maxCrawlBackoffShift = 5
 
-// nextCrawlDelay returns the pinned crawlInterval when set, otherwise a
-// jittered wait so a fleet of clients doesn't crawl in lockstep. Each pass in
-// a row that vetted nothing doubles it: when every front is unreachable,
-// redialing the whole list every few seconds only costs battery.
-func (c *Client) nextCrawlDelay() time.Duration {
-	d := c.crawlInterval
-	if d <= 0 {
-		d = time.Duration(6+rand.IntN(7)) * time.Second
+// waitForNextCrawl reports whether a config change or resume reset the backoff.
+// After one base interval, a waiting request can end the remaining idle delay.
+func (c *Client) waitForNextCrawl(timer *time.Timer, emptyPasses int) bool {
+	base := c.crawlInterval
+	if base <= 0 {
+		base = time.Duration(6+rand.IntN(7)) * time.Second
 	}
-	return d << min(c.emptyPasses.Load(), maxCrawlBackoffShift)
+
+	idleDeadline := time.Now().Add(base << emptyPasses)
+	timer.Reset(base)
+	select {
+	case <-c.ctx.Done():
+		return false
+	case <-c.crawlReset:
+		return true
+	case <-timer.C:
+	}
+	if emptyPasses == 0 {
+		return false
+	}
+
+	timer.Reset(time.Until(idleDeadline))
+	select {
+	case <-c.crawlReset:
+		return true
+	case <-c.ctx.Done():
+	case <-c.pool.crawlDemand:
+	case <-timer.C:
+	}
+	return false
 }
 
 // resetCrawlBackoff drops the backoff and starts the next pass right away. It
 // is for when the reason the last passes failed may be gone: a network change
 // or a new front list.
 func (c *Client) resetCrawlBackoff() {
-	c.emptyPasses.Store(0)
 	select {
-	case c.crawlNow <- struct{}{}:
+	case c.crawlReset <- struct{}{}:
 	default:
 	}
 }
