@@ -76,6 +76,9 @@ type frontPool struct {
 	scanMu sync.Mutex
 	ready  chan *front
 	closed chan struct{}
+	// A blocked Take offers demand until a front arrives or its context ends.
+	// The crawler receives only when it can start a pass.
+	crawlDemand chan struct{}
 }
 
 func newFrontPool(readySize int) *frontPool {
@@ -83,8 +86,9 @@ func newFrontPool(readySize int) *frontPool {
 		readySize = 500
 	}
 	return &frontPool{
-		ready:  make(chan *front, readySize),
-		closed: make(chan struct{}),
+		ready:       make(chan *front, readySize),
+		closed:      make(chan struct{}),
+		crawlDemand: make(chan struct{}),
 	}
 }
 
@@ -137,14 +141,26 @@ func (p *frontPool) readyCount() int {
 
 // Take returns a working front, blocking until one is available or ctx is cancelled.
 func (p *frontPool) Take(ctx context.Context) (*front, error) {
-	select {
-	case f := <-p.ready:
-		f.queued.Store(false)
-		return f, nil
-	case <-ctx.Done():
-		return nil, ctx.Err()
-	case <-p.closed:
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if p.isClosed() {
 		return nil, context.Canceled
+	}
+	if f, ok := p.tryTakeReady(); ok {
+		return f, nil
+	}
+	for {
+		select {
+		case f := <-p.ready:
+			f.queued.Store(false)
+			return f, nil
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case <-p.closed:
+			return nil, context.Canceled
+		case p.crawlDemand <- struct{}{}:
+		}
 	}
 }
 

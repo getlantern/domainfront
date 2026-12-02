@@ -77,6 +77,9 @@ type Client struct {
 	readyQueueSize     int
 	wg                 sync.WaitGroup
 	gate               *pauseGate
+
+	// crawlReset requests an immediate pass with fresh backoff after a config change or resume.
+	crawlReset chan struct{}
 }
 
 // Option configures a Client.
@@ -181,6 +184,7 @@ func New(ctx context.Context, config *Config, options ...Option) (*Client, error
 		httpClient:         http.DefaultClient,
 		crawlerConcurrency: defaultCrawlerConcurrency,
 		gate:               newPauseGate(),
+		crawlReset:         make(chan struct{}, 1),
 	}
 
 	for _, opt := range options {
@@ -300,6 +304,7 @@ func (c *Client) applyConfig(cfg *Config) error {
 	rand.Shuffle(len(fronts), func(i, j int) { fronts[i], fronts[j] = fronts[j], fronts[i] })
 
 	c.pool.Replace(fronts)
+	c.resetCrawlBackoff()
 	c.log.Debug("Applied config", "providers", len(expanded), "fronts", len(fronts))
 	return nil
 }
@@ -336,50 +341,98 @@ func (c *Client) returnAfterDialFailure(f *front) {
 func (c *Client) crawler() {
 	defer c.wg.Done()
 
-	// Use a reusable timer instead of time.After to avoid leaking timers.
-	// time.After creates a new timer each iteration that isn't GC'd until it
-	// fires — on memory-constrained devices this creates mounting GC pressure.
-	// Initialize stopped and drain to avoid an immediate spurious wake.
 	timer := time.NewTimer(0)
-	if !timer.Stop() {
-		<-timer.C
-	}
 	defer timer.Stop()
+	emptyPasses := 0
 
-	for {
-		if !c.gate.wait(c.ctx) {
-			return
-		}
-		if c.pool.readyCount() < 2 {
-			c.crawlAllFronts()
-		}
-
-		timer.Reset(c.nextCrawlDelay())
+	for c.gate.wait(c.ctx) {
+		// This pass also serves a reset queued during startup or while paused.
 		select {
-		case <-c.ctx.Done():
-			return
-		case <-timer.C:
+		case <-c.crawlReset:
+			emptyPasses = 0
+		default:
+		}
+		if c.pool.readyCount() >= 2 {
+			emptyPasses = 0
+		} else {
+			switch c.crawlAllFronts() {
+			case crawlVetted:
+				emptyPasses = 0
+			case crawlEmpty:
+				emptyPasses = min(emptyPasses+1, maxCrawlBackoffShift)
+			}
+		}
+
+		if c.waitForNextCrawl(timer, emptyPasses) {
+			emptyPasses = 0
 		}
 	}
 }
 
-// nextCrawlDelay returns the pinned crawlInterval when set, otherwise a
-// jittered wait so a fleet of clients doesn't crawl in lockstep.
-func (c *Client) nextCrawlDelay() time.Duration {
-	if c.crawlInterval > 0 {
-		return c.crawlInterval
+// maxCrawlBackoffShift caps the idle delay at 32 times the base interval.
+const maxCrawlBackoffShift = 5
+
+// waitForNextCrawl reports whether a config change or resume reset the backoff.
+// After one base interval, a waiting request can end the remaining idle delay.
+func (c *Client) waitForNextCrawl(timer *time.Timer, emptyPasses int) bool {
+	base := c.crawlInterval
+	if base <= 0 {
+		base = time.Duration(6+rand.IntN(7)) * time.Second
 	}
-	return time.Duration(6+rand.IntN(7)) * time.Second
+
+	idleDeadline := time.Now().Add(base << emptyPasses)
+	timer.Reset(base)
+	select {
+	case <-c.ctx.Done():
+		return false
+	case <-c.crawlReset:
+		return true
+	case <-timer.C:
+	}
+	if emptyPasses == 0 {
+		return false
+	}
+
+	timer.Reset(time.Until(idleDeadline))
+	select {
+	case <-c.crawlReset:
+		return true
+	case <-c.ctx.Done():
+	case <-c.pool.crawlDemand:
+	case <-timer.C:
+	}
+	return false
 }
 
-func (c *Client) crawlAllFronts() {
+// resetCrawlBackoff drops the backoff and starts the next pass right away. It
+// is for when the reason the last passes failed may be gone: a network change
+// or a new front list.
+func (c *Client) resetCrawlBackoff() {
+	select {
+	case c.crawlReset <- struct{}{}:
+	default:
+	}
+}
+
+type crawlResult int
+
+const (
+	// crawlSkipped is a pass that says nothing about reachability: there was
+	// nothing to dial, or it was cut short by a pause or shutdown.
+	crawlSkipped crawlResult = iota
+	crawlVetted
+	crawlEmpty
+)
+
+func (c *Client) crawlAllFronts() crawlResult {
 	candidates := c.pool.candidates()
 	if len(candidates) == 0 {
-		return
+		return crawlSkipped
 	}
 
 	sem := make(chan struct{}, c.crawlerConcurrency)
 	var wg sync.WaitGroup
+	var vetted atomic.Int32
 
 	for _, f := range candidates {
 		if c.ctx.Err() != nil || c.gate.isPaused() {
@@ -400,6 +453,7 @@ func (c *Client) crawlAllFronts() {
 			}
 
 			if c.vetFront(f) {
+				vetted.Add(1)
 				f.markSucceeded()
 				c.pool.addReady(f)
 				c.notifyCacheDirty()
@@ -411,6 +465,15 @@ func (c *Client) crawlAllFronts() {
 	}
 
 	wg.Wait()
+
+	switch {
+	case vetted.Load() > 0:
+		return crawlVetted
+	case c.ctx.Err() != nil || c.gate.isPaused():
+		return crawlSkipped
+	default:
+		return crawlEmpty
+	}
 }
 
 func (c *Client) vetFront(f *front) bool {
